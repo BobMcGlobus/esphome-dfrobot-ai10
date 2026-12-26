@@ -1,0 +1,101 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Access panel",
+        "description": "Home Assistant takes over who is let in. Everybody already enrolled with a face or palm keeps access. Fingers carry no name on the sensor: assign them to a person in the card afterwards, until then they are denied.",
+        "data": {
+          "mac": "Panel"
+        },
+        "data_description": {
+          "mac": "ESPHome device running the access panel packages"
+        }
+      }
+    },
+    "abort": {
+      "no_panels": "No ESPHome device with the access panel packages was found. The device must be online and may not be set up already.",
+      "already_configured": "This panel is already set up."
+    }
+  },
+  "device": {
+    "panel": {
+      "name": "{name} access"
+    }
+  },
+  "entity": {
+    "event": {
+      "access": {
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "granted": "Granted",
+              "denied": "Denied",
+              "rejected": "Not recognized"
+            }
+          },
+          "method": {
+            "name": "Method",
+            "state": {
+              "face": "Face",
+              "palm": "Palm",
+              "finger": "Finger"
+            }
+          },
+          "person": {
+            "name": "Person"
+          },
+          "label": {
+            "name": "Label"
+          },
+          "reason": {
+            "name": "Reason"
+          },
+          "person_id": {
+            "name": "Person ID"
+          }
+        }
+      }
+    },
+    "sensor": {
+      "last_person": {
+        "name": "Last person",
+        "state_attributes": {
+          "method": {
+            "name": "Method",
+            "state": {
+              "face": "Face",
+              "palm": "Palm",
+              "finger": "Finger"
+            }
+          },
+          "label": {
+            "name": "Label"
+          },
+          "time": {
+            "name": "Time"
+          }
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "no_device": {
+      "message": "The ESPHome device of this panel was not found."
+    },
+    "enrollment_running": {
+      "message": "Another enrollment is still running."
+    },
+    "panel_unavailable": {
+      "message": "The panel cannot be reached."
+    },
+    "slots_unknown": {
+      "message": "The fingerprint sensor does not tell which slots are free. Nothing was stored."
+    },
+    "fingerprint_full": {
+      "message": "The fingerprint sensor is full."
+    },
+    "unknown_person": {
+      "message": "This person does not exist any more."
+    }
+  }
+}

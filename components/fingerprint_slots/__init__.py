@@ -7,8 +7,8 @@ request and answer in one go, so they cannot get in each other's way.
 """
 
 import esphome.codegen as cg
-from esphome.components import uart
 import esphome.config_validation as cv
+from esphome.components import uart
 from esphome.const import CONF_ID
 
 CODEOWNERS = ["@BobMcGlobus"]

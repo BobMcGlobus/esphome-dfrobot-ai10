@@ -2,7 +2,8 @@
 #
 # Without the "Access Panel" integration every enrolled person is let in, as you
 # would expect from a stand-alone panel. Once the integration connects, it takes
-# over (access_set_managed) and decides for each person.
+# over (access_set_managed) and decides for each person. The panel remembers that:
+# while Home Assistant is down, a managed panel lets nobody in.
 
 substitutions:
   name_authorized: "Authorized"
@@ -19,6 +20,7 @@ api:
         - api.respond:
             data: !lambda |-
               root["protocol"] = 1;
+              root["managed"] = id(access_managed);
               root["seconds"] = (int) id(auth_timeout_seconds).state;
 
     - action: access_set_managed
@@ -54,6 +56,7 @@ api:
 globals:
   - id: access_managed
     type: bool
+    restore_value: true
     initial_value: "false"
   - id: access_pending
     type: bool
@@ -103,9 +106,7 @@ script:
                 id(access_fire)->execute("credential", method, ref, name, "", 0);
             - if:
                 condition:
-                  and:
-                    - lambda: return id(access_managed);
-                    - api.connected:
+                  lambda: return id(access_managed);
                 then:
                   - lambda: |-
                       id(access_pending) = true;

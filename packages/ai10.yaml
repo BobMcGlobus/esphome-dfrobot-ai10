@@ -49,6 +49,7 @@ api:
         user_name: string
         timeout: int
       then:
+        - script.stop: access_feedback
         - lambda: |-
             id(ai10_sensor)->enroll_user(0, std::string(user_name.c_str(), user_name.size()), timeout);
 
@@ -119,8 +120,10 @@ interval:
           auto *sensor = id(ai10_sensor);
           if (id(ai_face_detected).state != sensor->is_face_detected())
             id(ai_face_detected).publish_state(sensor->is_face_detected());
-          if (!id(ai_online).has_state() || id(ai_online).state != sensor->is_online())
+          if (!id(ai_online).has_state() || id(ai_online).state != sensor->is_online()) {
             id(ai_online).publish_state(sensor->is_online());
+            id(access_fire)->execute("users_updated", "ai", "", "", "", 0);
+          }
           id(access_enrolling) = (id(access_enrolling) & ~1) | (sensor->is_enrolling() ? 1 : 0);
           id(access_scanning) = sensor->is_scanning();
           id(access_refresh_state)->execute();

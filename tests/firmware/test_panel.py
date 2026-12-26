@@ -22,7 +22,7 @@ async def test_lists_occupied_finger_slots(panel):
 
 
 async def test_info(panel):
-    assert await panel.ask("access_info") == {"protocol": 1, "seconds": 30}
+    assert await panel.ask("access_info") == {"protocol": 1, "managed": False, "seconds": 30}
 
 
 async def scan(panel):
@@ -235,10 +235,14 @@ async def test_finger_enrollment_with_different_fingers(panel):
     assert 1 not in panel.fingerprint.templates
 
 
-async def test_finger_enrollment_with_a_bad_image(panel):
+async def test_finger_enrollment_with_a_bad_image_and_a_quick_retry(panel):
     await panel.call("fp_enroll", finger_id=1, num_scans=2)
     panel.fingerprint.finger = "messy"
     assert (await panel.event("enroll_failed"))["reason"] == "bad_image"
+    await panel.call("fp_enroll", finger_id=1, num_scans=2)
+    await panel.state("Auth State", "enrolling")
+    await asyncio.sleep(2.2)
+    assert panel.fingerprint.leds[-1][0] == 1  # Still breathing, waiting for the finger
 
 
 async def test_finger_enrollment_gives_up_and_can_be_cancelled(panel):

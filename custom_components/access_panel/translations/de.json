@@ -1,0 +1,101 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Zutrittspanel",
+        "description": "Home Assistant entscheidet ab jetzt, wer hereindarf. Alle bereits gespeicherten Gesichter und Handvenen behalten ihren Zutritt. Finger haben auf dem Sensor keinen Namen: Ordne sie danach in der Karte einer Person zu, bis dahin werden sie abgewiesen.",
+        "data": {
+          "mac": "Panel"
+        },
+        "data_description": {
+          "mac": "ESPHome-Gerät mit den Paketen des Zutrittspanels"
+        }
+      }
+    },
+    "abort": {
+      "no_panels": "Kein ESPHome-Gerät mit den Paketen des Zutrittspanels gefunden. Das Gerät muss online und darf noch nicht eingerichtet sein.",
+      "already_configured": "Dieses Panel ist bereits eingerichtet."
+    }
+  },
+  "device": {
+    "panel": {
+      "name": "{name} Zutritt"
+    }
+  },
+  "entity": {
+    "event": {
+      "access": {
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "granted": "Gewährt",
+              "denied": "Verweigert",
+              "rejected": "Nicht erkannt"
+            }
+          },
+          "method": {
+            "name": "Methode",
+            "state": {
+              "face": "Gesicht",
+              "palm": "Handvene",
+              "finger": "Finger"
+            }
+          },
+          "person": {
+            "name": "Person"
+          },
+          "label": {
+            "name": "Bezeichnung"
+          },
+          "reason": {
+            "name": "Grund"
+          },
+          "person_id": {
+            "name": "Personen-ID"
+          }
+        }
+      }
+    },
+    "sensor": {
+      "last_person": {
+        "name": "Letzte Person",
+        "state_attributes": {
+          "method": {
+            "name": "Methode",
+            "state": {
+              "face": "Gesicht",
+              "palm": "Handvene",
+              "finger": "Finger"
+            }
+          },
+          "label": {
+            "name": "Bezeichnung"
+          },
+          "time": {
+            "name": "Zeitpunkt"
+          }
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "no_device": {
+      "message": "Das ESPHome-Gerät dieses Panels wurde nicht gefunden."
+    },
+    "enrollment_running": {
+      "message": "Es wird gerade noch etwas anderes angelernt."
+    },
+    "panel_unavailable": {
+      "message": "Das Panel ist nicht erreichbar."
+    },
+    "slots_unknown": {
+      "message": "Der Fingerabdrucksensor verrät nicht, welche Plätze frei sind. Es wurde nichts gespeichert."
+    },
+    "fingerprint_full": {
+      "message": "Der Fingerabdrucksensor ist voll."
+    },
+    "unknown_person": {
+      "message": "Diese Person gibt es nicht mehr."
+    }
+  }
+}

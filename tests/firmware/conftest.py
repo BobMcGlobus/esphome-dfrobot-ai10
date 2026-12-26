@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from collections.abc import Callable
+from pathlib import Path
 
-from aioesphomeapi import APIClient
 import pytest
-
+from aioesphomeapi import APIClient
 from simulator import FingerprintSensor, VisionSensor
 
 HERE = Path(__file__).parent

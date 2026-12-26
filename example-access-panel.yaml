@@ -1,0 +1,54 @@
+# Access panel with face, palm and fingerprint recognition for Home Assistant.
+# Hardware: ESP32-S3, DFRobot SEN0677 and an R503 / Grow fingerprint sensor.
+
+substitutions:
+  # All entity names can be changed like this, see the packages for the list
+  name_authorized: "Authorized"
+
+esphome:
+  name: terrace-panel
+  friendly_name: Terrace Panel
+
+esp32:
+  variant: esp32s3
+  framework:
+    type: esp-idf
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+logger:
+
+ota:
+  - platform: esphome
+
+api:
+  encryption:
+    key: !secret api_key
+
+external_components:
+  - source: github://BobMcGlobus/esphome-dfrobot-ai10@main
+
+packages:
+  access_panel:
+    url: https://github.com/BobMcGlobus/esphome-dfrobot-ai10
+    ref: main
+    files:
+      - packages/core.yaml
+      - packages/ai10.yaml
+      - packages/fingerprint.yaml
+
+uart:
+  - id: uart_ai10
+    tx_pin: GPIO33
+    rx_pin: GPIO34
+    baud_rate: 115200
+  - id: uart_fingerprint
+    tx_pin: GPIO37
+    rx_pin: GPIO36
+    baud_rate: 57600
+
+# Touch output of the fingerprint sensor, leave out if it is not connected
+fingerprint_grow:
+  sensing_pin: GPIO38

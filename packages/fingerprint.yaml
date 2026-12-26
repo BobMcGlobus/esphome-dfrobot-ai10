@@ -52,6 +52,7 @@ api:
         - fingerprint_grow.enroll:
             finger_id: !lambda return finger_id;
             num_scans: !lambda return num_scans;
+        - script.stop: access_feedback  # Would switch the light off in the middle
         - script.execute: access_refresh_state
         - script.execute: fp_show_place
         - script.execute: fp_enroll_timeout

@@ -1,0 +1,8 @@
+{
+  "entity": {
+    "event": {
+      "access": { "default": "mdi:door", "state_attributes": { "event_type": { "state": { "granted": "mdi:door-open", "denied": "mdi:door-closed-lock", "rejected": "mdi:account-question" } } } }
+    },
+    "sensor": { "last_person": { "default": "mdi:account-clock" } }
+  }
+}
