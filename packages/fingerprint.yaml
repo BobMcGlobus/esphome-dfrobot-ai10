@@ -1,0 +1,236 @@
+# Grow / R503 fingerprint sensor for the access panel. Needs core.yaml and a UART:
+#
+#   uart:
+#     - id: uart_fingerprint
+#       tx_pin: GPIO37
+#       rx_pin: GPIO36
+#       baud_rate: 57600
+#
+# Add the touch output of the sensor if it is connected:
+#
+#   fingerprint_grow:
+#     sensing_pin: GPIO38
+
+substitutions:
+  fingerprint_uart_id: uart_fingerprint
+  # Enrollment is given up when no finger shows up for this long
+  fp_enroll_timeout: 60s
+  name_fp_count: "Fingerprint Count"
+  name_fp_last_id: "Fingerprint Last ID"
+  name_fp_confidence: "Fingerprint Confidence"
+  name_fp_status: "Fingerprint Status"
+  name_fp_capacity: "Fingerprint Capacity"
+  name_fp_security: "Fingerprint Security Level"
+
+api:
+  actions:
+    # {ok, capacity, count, slots: [..]} - "ok" is false if the sensor cannot list its slots
+    - action: fp_slots
+      supports_response: only
+      then:
+        - api.respond:
+            data: !lambda |-
+              const uint16_t capacity = id(fp_capacity).has_state() ? (uint16_t) id(fp_capacity).state : 0;
+              std::vector<uint16_t> slots;
+              root["ok"] = capacity > 0 && id(fp_slots_reader)->read(capacity, slots);
+              root["capacity"] = capacity;
+              root["count"] = id(fp_count).has_state() ? (int) id(fp_count).state : 0;
+              JsonArray list = root["slots"].to<JsonArray>();
+              for (uint16_t slot : slots) list.add(slot);
+
+    - action: fp_enroll
+      variables:
+        finger_id: int
+        num_scans: int
+      then:
+        - globals.set:
+            id: access_enrolling
+            value: !lambda return id(access_enrolling) | 2;
+        - globals.set:
+            id: fp_fail_reason
+            value: '"scans_differ"'
+        - fingerprint_grow.enroll:
+            finger_id: !lambda return finger_id;
+            num_scans: !lambda return num_scans;
+        - script.execute: access_refresh_state
+        - script.execute: fp_show_place
+        - script.execute: fp_enroll_timeout
+
+    - action: fp_cancel
+      then:
+        - script.execute:
+            id: fp_cancel_enroll
+            reason: "cancelled"
+
+    - action: fp_delete
+      variables:
+        finger_id: int
+      then:
+        - fingerprint_grow.delete:
+            finger_id: !lambda return finger_id;
+
+globals:
+  - id: fp_fail_reason
+    type: std::string
+    initial_value: '"scans_differ"'
+
+fingerprint_slots:
+  id: fp_slots_reader
+  uart_id: ${fingerprint_uart_id}
+
+fingerprint_grow:
+  id: fp_sensor
+  uart_id: ${fingerprint_uart_id}
+
+  on_finger_scan_start:
+    - if:
+        condition:
+          lambda: return !id(authorized).state;
+        then:
+          - fingerprint_grow.aura_led_control:
+              state: ALWAYS_ON
+              speed: 0
+              color: BLUE
+              count: 0
+
+  on_finger_scan_matched:
+    - lambda: |-
+        id(access_credential)->execute("finger", to_string(finger_id), "");
+
+  on_finger_scan_unmatched:
+    - lambda: |-
+        id(access_fire)->execute("rejected", "finger", "", "", "unknown_user", 0);
+        id(access_deny)->execute("rejected");
+
+  # Finger moved or lifted too early: nothing was compared, so nothing was rejected
+  on_finger_scan_misplaced:
+    - script.execute: fp_show_nothing
+  on_finger_scan_invalid:
+    - globals.set:
+        id: fp_fail_reason
+        value: '"bad_image"'
+    - script.execute: fp_show_nothing
+
+  on_enrollment_scan:
+    - lambda: |-
+        id(access_fire)->execute("enroll_progress", "finger", to_string(finger_id), "", "", scan_num);
+    - fingerprint_grow.aura_led_control:
+        state: FLASHING
+        speed: 50
+        color: CYAN
+        count: 2
+    - script.execute: fp_show_place
+
+  on_enrollment_done:
+    - script.execute: fp_enroll_end
+    - lambda: |-
+        id(access_fire)->execute("enrolled", "finger", to_string(finger_id), "", "", 0);
+    - fingerprint_grow.aura_led_control:
+        state: BREATHING
+        speed: 100
+        color: GREEN
+        count: 2
+
+  on_enrollment_failed:
+    - script.execute: fp_enroll_end
+    - lambda: |-
+        id(access_fire)->execute("enroll_failed", "finger", to_string(finger_id), "",
+                                 id(fp_fail_reason), 0);
+    - script.execute:
+        id: access_feedback
+        state: "enroll_failed"
+
+script:
+  - id: fp_enroll_end
+    then:
+      - script.stop: fp_enroll_timeout
+      - script.stop: fp_show_place
+      - globals.set:
+          id: access_enrolling
+          value: !lambda return id(access_enrolling) & ~2;
+      - script.execute: access_refresh_state
+
+  - id: fp_cancel_enroll
+    parameters:
+      reason: string
+    then:
+      - if:
+          condition:
+            lambda: return (id(access_enrolling) & 2) != 0;
+          then:
+            - globals.set:
+                id: fp_fail_reason
+                value: !lambda return reason;
+            - fingerprint_grow.cancel_enroll:
+
+  # Never keep waiting for a finger that will not come: the panel lets nobody in meanwhile
+  - id: fp_enroll_timeout
+    mode: restart
+    then:
+      - delay: ${fp_enroll_timeout}
+      - script.execute:
+          id: fp_cancel_enroll
+          reason: "timeout"
+
+  # Breathing cyan: put your finger on the sensor
+  - id: fp_show_place
+    mode: restart
+    then:
+      - delay: 1s
+      - fingerprint_grow.aura_led_control:
+          state: BREATHING
+          speed: 150
+          color: CYAN
+          count: 0
+
+  - id: fp_show_nothing
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: return !id(authorized).state && id(access_enrolling) == 0;
+          then:
+            - fingerprint_grow.aura_led_control:
+                state: ALWAYS_OFF
+                speed: 0
+                color: RED
+                count: 0
+
+  - id: !extend access_show_granted
+    then:
+      - fingerprint_grow.aura_led_control:
+          state: ALWAYS_ON
+          speed: 0
+          color: GREEN
+          count: 0
+  - id: !extend access_show_denied
+    then:
+      - fingerprint_grow.aura_led_control:
+          state: FLASHING
+          speed: 50
+          color: RED
+          count: 3
+  - id: !extend access_show_idle
+    then:
+      - fingerprint_grow.aura_led_control:
+          state: ALWAYS_OFF
+          speed: 0
+          color: RED
+          count: 0
+
+sensor:
+  - platform: fingerprint_grow
+    fingerprint_count:
+      id: fp_count
+      name: ${name_fp_count}
+    last_finger_id:
+      name: ${name_fp_last_id}
+    last_confidence:
+      name: ${name_fp_confidence}
+    status:
+      name: ${name_fp_status}
+    capacity:
+      id: fp_capacity
+      name: ${name_fp_capacity}
+    security_level:
+      name: ${name_fp_security}

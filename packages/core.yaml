@@ -1,0 +1,241 @@
+# Access panel: decision, feedback and the interface to Home Assistant.
+#
+# Without the "Access Panel" integration every enrolled person is let in, as you
+# would expect from a stand-alone panel. Once the integration connects, it takes
+# over (access_set_managed) and decides for each person.
+
+substitutions:
+  name_authorized: "Authorized"
+  name_auth_state: "Auth State"
+  name_auth_method: "Auth Method"
+  name_auth_time: "Authorization Time"
+  name_auth_revoke: "Revoke Authorization"
+
+api:
+  actions:
+    - action: access_info
+      supports_response: only
+      then:
+        - api.respond:
+            data: !lambda |-
+              root["protocol"] = 1;
+              root["seconds"] = (int) id(auth_timeout_seconds).state;
+
+    - action: access_set_managed
+      variables:
+        managed: bool
+      then:
+        - globals.set:
+            id: access_managed
+            value: !lambda return managed;
+
+    - action: access_grant
+      variables:
+        person: string
+        seconds: int
+      then:
+        - script.execute:
+            id: access_grant
+            label: !lambda return person;
+            seconds: !lambda return seconds;
+
+    - action: access_deny
+      variables:
+        reason: string
+      then:
+        - script.execute:
+            id: access_deny
+            state: !lambda return reason;
+
+    - action: access_revoke
+      then:
+        - script.execute: access_revoke
+
+globals:
+  - id: access_managed
+    type: bool
+    initial_value: "false"
+  - id: access_pending
+    type: bool
+    initial_value: "false"
+  - id: access_scanning
+    type: bool
+    initial_value: "false"
+  # Bit 0: vision sensor, bit 1: fingerprint sensor
+  - id: access_enrolling
+    type: int
+    initial_value: "0"
+
+script:
+  # Everything Home Assistant needs to know goes through this one event
+  - id: access_fire
+    parameters:
+      type: string
+      method: string
+      ref: string
+      name: string
+      reason: string
+      step: int
+    then:
+      - homeassistant.event:
+          event: esphome.access_panel
+          data:
+            type: !lambda return type;
+            method: !lambda return method;
+            ref: !lambda return ref;
+            name: !lambda return name;
+            reason: !lambda return reason;
+            step: !lambda return to_string(step);
+
+  # A face, palm or finger was recognized by its sensor
+  - id: access_credential
+    mode: restart
+    parameters:
+      method: string
+      ref: string
+      name: string
+    then:
+      - if:
+          condition:
+            lambda: return id(access_enrolling) == 0;
+          then:
+            - lambda: |-
+                id(access_fire)->execute("credential", method, ref, name, "", 0);
+            - if:
+                condition:
+                  and:
+                    - lambda: return id(access_managed);
+                    - api.connected:
+                then:
+                  - lambda: |-
+                      id(access_pending) = true;
+                      if (!id(authorized).state) id(auth_state).publish_state("checking");
+                  - delay: 3s
+                  - if:
+                      condition:
+                        lambda: return id(access_pending);
+                      then:
+                        - script.execute:
+                            id: access_deny
+                            state: "no_response"
+                else:
+                  - script.execute:
+                      id: access_grant
+                      label: !lambda |-
+                        return (name.empty() ? "#" + ref : name) + " (" + method + ")";
+                      seconds: 0
+
+  - id: access_grant
+    mode: restart
+    parameters:
+      label: string
+      seconds: int
+    then:
+      - lambda: |-
+          id(access_pending) = false;
+          id(access_feedback).stop();
+          id(auth_method).publish_state(label);
+          id(authorized).publish_state(true);
+          id(auth_state).publish_state("authorized");
+      - script.execute: access_show_granted
+      - delay: !lambda |-
+          return (seconds > 0 ? seconds : (int) id(auth_timeout_seconds).state) * 1000;
+      - script.execute: access_lock
+
+  - id: access_deny
+    parameters:
+      state: string
+    then:
+      - lambda: id(access_pending) = false;
+      # Someone unknown walking past must not lock out the person already let in
+      - if:
+          condition:
+            lambda: return !id(authorized).state;
+          then:
+            - script.execute:
+                id: access_feedback
+                state: !lambda return state;
+
+  - id: access_feedback
+    mode: restart
+    parameters:
+      state: string
+    then:
+      - lambda: id(auth_state).publish_state(state);
+      - script.execute: access_show_denied
+      - delay: 2s
+      - script.execute: access_show_idle
+      - script.execute: access_refresh_state
+
+  - id: access_revoke
+    then:
+      - script.stop: access_grant
+      - script.execute: access_lock
+
+  - id: access_lock
+    then:
+      - lambda: |-
+          id(authorized).publish_state(false);
+          id(auth_method).publish_state("");
+      - script.execute: access_show_idle
+      - script.execute: access_refresh_state
+
+  - id: access_refresh_state
+    then:
+      - lambda: |-
+          if (id(authorized).state || id(access_feedback).is_running()) return;
+          const char *state = id(access_enrolling) != 0 ? "enrolling" : id(access_scanning) ? "scanning" : "idle";
+          if (id(auth_state).state != state) id(auth_state).publish_state(state);
+
+  # Hooks for lights and sounds, filled by the other packages or your own config
+  # with "id: !extend access_show_granted"
+  - id: access_show_granted
+    then: []
+  - id: access_show_denied
+    then: []
+  - id: access_show_idle
+    then: []
+
+text_sensor:
+  - platform: template
+    id: auth_state
+    name: ${name_auth_state}
+    icon: mdi:shield-half-full
+  - platform: template
+    id: auth_method
+    name: ${name_auth_method}
+    icon: mdi:account-check
+
+binary_sensor:
+  - platform: template
+    id: authorized
+    name: ${name_authorized}
+    icon: mdi:shield-check
+
+number:
+  - platform: template
+    id: auth_timeout_seconds
+    name: ${name_auth_time}
+    icon: mdi:timer-cog
+    min_value: 5
+    max_value: 120
+    step: 1
+    unit_of_measurement: s
+    mode: slider
+    initial_value: 30
+    optimistic: true
+    restore_value: true
+
+button:
+  - platform: template
+    name: ${name_auth_revoke}
+    icon: mdi:shield-off-outline
+    on_press:
+      - script.execute: access_revoke
+
+esphome:
+  on_boot:
+    - priority: -100
+      then:
+        - lambda: id(authorized).publish_state(false);
+        - script.execute: access_refresh_state
