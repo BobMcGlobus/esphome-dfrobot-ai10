@@ -52,7 +52,7 @@ script:
 
 ## 2. Integration and card
 
-1. In HACS, open *Custom repositories*, add `https://github.com/BobMcGlobus/esphome-dfrobot-ai10` as an *Integration* and install **Access Panel**. Without HACS, copy `custom_components/access_panel` to your configuration directory.
+1. In the Marketplace (HACS before Home Assistant 2026.11), add `https://github.com/BobMcGlobus/esphome-dfrobot-ai10` as a custom repository of the type *Integration* and install **Access Panel**. Without it, copy `custom_components/access_panel` to your configuration directory.
 2. Restart Home Assistant, then add the integration **Access Panel** and choose the panel.
 3. Add the card **Access Panel** to a dashboard. It comes with the integration, there is no resource to add.
 

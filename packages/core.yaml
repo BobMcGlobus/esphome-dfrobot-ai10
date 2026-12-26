@@ -211,6 +211,7 @@ binary_sensor:
   - platform: template
     id: authorized
     name: ${name_authorized}
+    device_class: lock
     icon: mdi:shield-check
 
 number:
