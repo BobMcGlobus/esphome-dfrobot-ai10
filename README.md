@@ -4,16 +4,96 @@ An ESPHome external component for the [DFRobot SEN0677](https://www.dfrobot.com/
 
 The UART protocol was reverse-engineered from the [DFRobot_AI10 Arduino library](https://github.com/DFRobot/DFRobot_AI10) source code (MIT License).
 
+The repository also contains a complete **access panel** built on top of it: face, palm and fingerprint at the door, with people, enrollment, permissions and history managed from a Home Assistant card.
+
+| People | Enrollment | History |
+|---|---|---|
+| ![People](docs/people.png) | ![Enrollment](docs/enroll.png) | ![History](docs/history.png) |
+
+- [Access panel](#access-panel) — the finished solution for Home Assistant
+- [Sensor component](#sensor-component) — only the SEN0677 in your own ESPHome configuration
+
+# Access panel
+
+- **People instead of UIDs.** A person can have several faces, palms and fingers.
+- **Enrollment from the card**, with live feedback from the sensor: come closer, hold still, lift the finger, done.
+- **Permissions.** Switch a person off, limit access to a period (guests) or to weekly time windows (cleaning on Tuesdays from 8 to 12).
+- **History** of who was let in, who was denied and why, and how often somebody unknown was at the door. The last 1000 visits are kept, independent of the recorder.
+- **Safe by default.** Whatever is stored on a sensor but not assigned to a person is denied. Only administrators can see and change people.
+
+## 1. Firmware
+
+[example-access-panel.yaml](example-access-panel.yaml) is a complete configuration. The packages do the work, you add the pins:
+
+```yaml
+external_components:
+  - source: github://BobMcGlobus/esphome-dfrobot-ai10@main
+
+packages:
+  access_panel:
+    url: https://github.com/BobMcGlobus/esphome-dfrobot-ai10
+    ref: main
+    files:
+      - packages/core.yaml         # Decision, feedback, interface to Home Assistant
+      - packages/ai10.yaml         # Face and palm (SEN0677)
+      - packages/fingerprint.yaml  # Fingerprint (R503 / Grow), optional
+```
+
+You need at least one of `ai10.yaml` and `fingerprint.yaml`. Every entity name is a substitution (`name_authorized`, `name_ai_start`, …), so you can translate them or keep the names of an existing device.
+
+`binary_sensor.…_authorized` is on for the time set in *Authorization Time* after somebody was let in. The scripts `access_show_granted`, `access_show_denied` and `access_show_idle` are hooks for your own lights and sounds:
+
+```yaml
+script:
+  - id: !extend access_show_granted
+    then:
+      - output.turn_on: buzzer
+```
+
+## 2. Integration and card
+
+1. In the Marketplace (HACS before Home Assistant 2026.11), add `https://github.com/BobMcGlobus/esphome-dfrobot-ai10` as a custom repository of the type *Integration* and install **Access Panel**. Without it, copy `custom_components/access_panel` to your configuration directory.
+2. Restart Home Assistant, then add the integration **Access Panel** and choose the panel.
+3. Add the card **Access Panel** to a dashboard. It comes with the integration, there is no resource to add.
+
+Faces and palms that are already enrolled become people with their name and keep access. **Fingers have no name on the sensor, so they are denied until you assign them** in the card, below *Not assigned*.
+
+The integration adds an event entity (`granted`, `denied`, `rejected` with person, method and reason) and a sensor with the last person, for example to greet somebody or to be notified about strangers:
+
+```yaml
+triggers:
+  - trigger: state
+    entity_id: event.terrace_access
+    not_from: unavailable
+conditions:
+  - condition: state
+    entity_id: event.terrace_access
+    attribute: event_type
+    state: rejected
+actions:
+  - action: notify.notify
+    data:
+      message: Somebody unknown is at the terrace door.
+```
+
+## Who decides?
+
+Without the integration the panel lets in everybody who is enrolled. With it, Home Assistant decides within a fraction of a second, and the panel remembers that it has to ask: if Home Assistant is down, nobody is let in (`no_response`). Removing or disabling the integration hands the decision back to the panel. If the panel was offline at that moment, call its action `access_set_managed` with `managed: false` later.
+
+A face sensor is a convenience, not a high-security lock. Have a key.
+
+# Sensor component
+
 ## Features
 
 - **Face recognition** — enroll and recognize faces with UID + username
 - **Palm vein recognition** — enroll and recognize palm veins (same API, sensor auto-detects)
 - **QR code scanning** — read QR codes with configurable timeout
-- **User management** — enroll, delete single users, delete all users, list user IDs
-- **Continuous recognition** — stream recognition results in real-time
-- **ESPHome automations** — native `on_recognized` and `on_qr_scanned` triggers
+- **User management** — enroll with progress, delete, list users with their names
+- **Continuous recognition** — keeps scanning for as long as you ask, also when the sensor gives up on its own
+- **Command queue** — commands never abort each other; starting a scan during an enrollment waits for its end
+- **ESPHome automations** — native triggers for everything that happens
 - **Non-blocking** — async state machine, no `delay()` calls in the main loop
-- **Home Assistant integration** — buttons, sensors, and binary sensors out of the box
 - **Pure ESPHome** — no Arduino library dependency, works with ESP-IDF framework
 
 ## Hardware
@@ -38,39 +118,13 @@ The UART protocol was reverse-engineered from the [DFRobot_AI10 Arduino library]
 
 ## Installation
 
-### Option 1: Local (recommended for development)
-
-Copy the `components/dfrobot_ai10/` folder into your ESPHome config directory:
-
-```
-esphome/
-├── your-device.yaml
-└── components/
-    └── dfrobot_ai10/
-        ├── __init__.py
-        ├── dfrobot_ai10.h
-        └── dfrobot_ai10.cpp
-```
-
-Then reference it in your YAML:
-
 ```yaml
 external_components:
-  - source:
-      type: local
-      path: components
-```
-
-### Option 2: GitHub (recommended for users)
-
-```yaml
-external_components:
-  - source:
-      type: git
-      url: https://github.com/BobMcGlobus/esphome-dfrobot-ai10
-      ref: main
+  - source: github://BobMcGlobus/esphome-dfrobot-ai10@main
     components: [dfrobot_ai10]
 ```
+
+For development, clone the repository and use `source: { type: local, path: components }`.
 
 ## Configuration
 
@@ -149,7 +203,7 @@ button:
   - platform: template
     name: "Stop Recognition"
     on_press:
-      - lambda: id(ai10_sensor)->send_reset();
+      - lambda: id(ai10_sensor)->stop_recognition();
 
   - platform: template
     name: "Scan QR Code"
@@ -157,12 +211,12 @@ button:
       - lambda: id(ai10_sensor)->scan_qr_code(15);
 ```
 
-### Services (for calls with parameters)
+### Actions (for calls with parameters)
 
 ```yaml
 api:
-  services:
-    - service: enroll_user
+  actions:
+    - action: enroll_user
       variables:
         user_name: string
         is_admin: bool
@@ -171,13 +225,13 @@ api:
             uint8_t admin = is_admin ? 1 : 0;
             id(ai10_sensor)->enroll_user(admin, user_name.c_str(), 10);
 
-    - service: delete_user
+    - action: delete_user
       variables:
         uid: int
       then:
         - lambda: id(ai10_sensor)->delete_user(uid);
 
-    - service: start_recognition
+    - action: start_recognition
       variables:
         timeout: int
         continuous: bool
@@ -193,36 +247,49 @@ The `on_recognized` trigger is the recommended way to react to events. If you ad
 
 All methods can be called from ESPHome lambdas via `id(ai10_sensor)->method()`.
 
-All commands use a **non-blocking state machine**: they send a RESET first, then execute the actual command after the sensor confirms the reset. This means no `delay()` calls block the main loop.
+Commands wait in a queue, so none of them blocks the main loop or interrupts another one.
 
 | Method | Description |
 |--------|-------------|
-| `start_recognition(timeout, continuous)` | Start face/palm recognition. Set `continuous=true` for continuous scanning. |
-| `send_reset()` | Stop any running operation (recognition, enrollment, QR scan). |
-| `enroll_user(admin, name, timeout)` | Enroll a new face or palm. Hold face/palm in front of sensor. `admin`: 0=normal, 1=admin. |
+| `start_recognition(timeout, continuous)` | Scan for faces and palms. With `continuous=true` the scan goes on after a match until the timeout is over. |
+| `start_session(max_seconds)` | Same as `start_recognition(max_seconds, true)`. |
+| `stop_recognition()` | Stop scanning. Does not touch a running enrollment. |
+| `enroll_user(admin, name, timeout)` | Enroll a new face or palm. `admin`: 0=normal, 1=admin. |
+| `cancel_enroll()` | Cancel an enrollment. |
 | `delete_user(uid)` | Delete a specific user by UID. |
 | `delete_all_users()` | Delete all enrolled users. |
-| `get_all_user_ids()` | Query number of enrolled users and their UIDs (logged + stored). |
+| `refresh_users()` | Read all users including their names. Happens after every start on its own. |
 | `scan_qr_code(timeout)` | Start QR code scanning with timeout in seconds. |
+| `send_reset()` | Drop all commands and return the sensor to idle. |
 
 ### Getters (for use in template sensors)
 
 | Getter | Returns | Description |
 |--------|---------|-------------|
+| `is_online()` | `bool` | The sensor answers |
+| `is_scanning()` / `is_enrolling()` | `bool` | What the sensor is busy with |
+| `is_face_detected()` | `bool` | `true` while a face/palm is in front of sensor |
+| `is_recognized()` | `bool` | `true` after a successful recognition |
 | `get_last_uid()` | `uint16_t` | UID of last recognized user |
 | `get_last_user_name()` | `std::string` | Name of last recognized user |
 | `get_last_type()` | `RecognitionType` | `TYPE_FACE`, `TYPE_PALM`, or `TYPE_QR` |
-| `is_recognized()` | `bool` | `true` after a successful recognition |
-| `is_face_detected()` | `bool` | `true` while a face/palm is in front of sensor |
 | `get_last_qr_data()` | `std::string` | Content of last scanned QR code |
-| `get_user_count()` | `uint8_t` | Number of enrolled users (after `get_all_user_ids()`) |
+| `get_users()` | `std::vector<User>` | Enrolled users with `uid`, `name` and `admin` |
+| `get_user_count()` | `size_t` | Number of enrolled users |
 
 ### Triggers
 
 | Trigger | Variables | Description |
 |---------|-----------|-------------|
-| `on_recognized` | `name` (string), `uid` (uint16) | Fires on successful face/palm recognition |
-| `on_qr_scanned` | `qr_data` (string) | Fires when a QR code is successfully read |
+| `on_recognized` | `name` (string), `uid` (uint16) | Face/palm recognized |
+| `on_rejected` | `reason` (string) | Somebody is there, but unknown (`unknown_user`) or not alive (`liveness_failed`) |
+| `on_qr_scanned` | `qr_data` (string) | QR code read |
+| `on_enroll_progress` | `hint` (string) | Position while enrolling: `hold`, `not_visible`, `too_far`, `too_close`, `too_left`, … |
+| `on_enrolled` | `name` (string), `uid` (uint16) | Enrollment finished |
+| `on_enroll_failed` | `reason` (string) | `timeout`, `already_enrolled`, `max_users`, `cancelled`, … |
+| `on_users_updated` | — | The user list changed or was read |
+
+The position hints follow the documentation of a related sensor family; DFRobot does not document them for the SEN0677.
 
 ## How It Works
 
@@ -237,16 +304,13 @@ The sensor automatically detects whether it sees a face or a palm — there is n
 
 The sensor uses the **username as a unique key**. You cannot enroll the same name twice — even for different biometric types. To enroll both face and palm for the same person, use slightly different names (e.g., `"Jonas"` for face, `"Jonas-Palm"` for palm vein).
 
-### Non-Blocking Command Flow
+### Command Flow
 
-Every command follows this async pattern:
+1. A command is queued. A running scan is stopped for it and resumed afterwards.
+2. A RESET is sent; once the sensor confirms it, the actual command follows.
+3. The reply is processed and triggers are fired. A sensor that does not answer is reported as offline.
 
-1. Public method stores parameters and sets `pending_action_`
-2. A RESET command is sent to abort any running operation
-3. When the RESET reply arrives, `execute_pending_action_()` sends the actual command
-4. The reply is processed and triggers are fired
-
-This ensures the ESP32 main loop is never blocked, keeping WiFi, other components, and the watchdog timer running smoothly.
+RESET does **not** end a continuous recognition. The component replaces it with a one second single recognition that ends by itself.
 
 ### Protocol
 
@@ -266,8 +330,18 @@ RX: [0xEF][0xAA][MsgID][LenH][LenL][payload...][XOR]
 
 - **Sensor:** DFRobot SEN0677 AI Binocular Vision Sensor
 - **MCU:** ESP32-S3 (Waveshare ESP32-S3-ETH, W5500 Ethernet)
-- **Framework:** ESP-IDF (ESPHome 2026.1.5)
+- **Framework:** ESP-IDF (ESPHome 2026.12)
 - **Baud rate:** 115200 (fixed, cannot be changed)
+
+## Development
+
+```bash
+# Firmware as a Linux program against simulated sensors
+pip install -r tests/firmware/requirements.txt && (cd tests/firmware && pytest)
+
+# Integration
+pip install -r tests/integration/requirements.txt && (cd tests/integration && pytest)
+```
 
 ## License
 

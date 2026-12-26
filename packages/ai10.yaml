@@ -1,0 +1,193 @@
+# Face and palm recognition for the access panel. Needs core.yaml and a UART:
+#
+#   uart:
+#     - id: uart_ai10
+#       tx_pin: GPIO33
+#       rx_pin: GPIO34
+#       baud_rate: 115200
+
+substitutions:
+  ai10_uart_id: uart_ai10
+  # Longest scan started by the button. Usually a motion sensor stops it earlier.
+  ai10_scan_seconds: "600"
+  name_ai_start: "AI Start Recognition"
+  name_ai_stop: "AI Stop Recognition"
+  name_ai_scan_qr: "AI Scan QR Code"
+  name_ai_refresh: "AI Refresh User List"
+  name_ai_reset: "AI Sensor Reset"
+  name_ai_user: "AI Recognized User"
+  name_ai_uid: "AI Recognized UID"
+  name_ai_qr: "AI QR Code"
+  name_ai_user_count: "AI User Count"
+  name_ai_face_detected: "AI Face Detected"
+  name_ai_online: "AI Sensor Online"
+
+api:
+  actions:
+    # {online, loaded, users: [{uid, name, admin}]}
+    - action: ai_users
+      supports_response: only
+      then:
+        - api.respond:
+            data: !lambda |-
+              root["online"] = id(ai10_sensor)->is_online();
+              root["loaded"] = id(ai10_sensor)->has_users();
+              JsonArray users = root["users"].to<JsonArray>();
+              for (const auto &user : id(ai10_sensor)->get_users()) {
+                JsonObject entry = users.add<JsonObject>();
+                entry["uid"] = user.uid;
+                entry["name"] = user.name;
+                entry["admin"] = user.admin;
+              }
+
+    - action: ai_refresh
+      then:
+        - lambda: id(ai10_sensor)->refresh_users();
+
+    - action: ai_enroll
+      variables:
+        user_name: string
+        timeout: int
+      then:
+        - script.stop: access_feedback
+        - lambda: |-
+            id(ai10_sensor)->enroll_user(0, std::string(user_name.c_str(), user_name.size()), timeout);
+
+    - action: ai_cancel
+      then:
+        - lambda: id(ai10_sensor)->cancel_enroll();
+
+    - action: ai_delete
+      variables:
+        uid: int
+      then:
+        - lambda: id(ai10_sensor)->delete_user(uid);
+
+    - action: ai_scan
+      variables:
+        seconds: int
+      then:
+        - lambda: |-
+            if (seconds > 0) id(ai10_sensor)->start_session(seconds);
+            else id(ai10_sensor)->stop_recognition();
+
+dfrobot_ai10:
+  id: ai10_sensor
+  uart_id: ${ai10_uart_id}
+
+  on_recognized:
+    - lambda: |-
+        id(ai_recognized_user).publish_state(name);
+        id(ai_recognized_uid).publish_state(uid);
+        id(access_credential)->execute(
+            dfrobot_ai10::DFRobotAI10Component::type_to_str(id(ai10_sensor)->get_last_type()),
+            to_string(uid), name);
+
+  on_rejected:
+    - lambda: |-
+        if (id(access_enrolling) != 0) return;
+        id(access_fire)->execute("rejected", "face", "", "", reason, 0);
+        id(access_deny)->execute("rejected");
+
+  on_qr_scanned:
+    - lambda: |-
+        id(ai_qr_code).publish_state(qr_data);
+        id(access_fire)->execute("qr", "qr", qr_data, "", "", 0);
+
+  on_enroll_progress:
+    - lambda: id(access_fire)->execute("enroll_progress", "ai", "", "", hint, 0);
+  on_enrolled:
+    - lambda: |-
+        id(access_fire)->execute("enrolled", uid > dfrobot_ai10::MAX_FACE_UID ? "palm" : "face", to_string(uid),
+                                 name, "", 0);
+    - script.execute: access_show_granted
+    - delay: 2s
+    - script.execute: access_show_idle
+  on_enroll_failed:
+    - lambda: |-
+        id(access_fire)->execute("enroll_failed", "ai", "", "", reason, 0);
+        id(access_feedback)->execute("enroll_failed");
+
+  on_users_updated:
+    - lambda: |-
+        id(ai_user_count).publish_state(id(ai10_sensor)->get_user_count());
+        id(access_fire)->execute("users_updated", "ai", "", "", "", 0);
+
+interval:
+  - interval: 250ms
+    then:
+      - lambda: |-
+          auto *sensor = id(ai10_sensor);
+          if (id(ai_face_detected).state != sensor->is_face_detected())
+            id(ai_face_detected).publish_state(sensor->is_face_detected());
+          if (!id(ai_online).has_state() || id(ai_online).state != sensor->is_online()) {
+            id(ai_online).publish_state(sensor->is_online());
+            id(access_fire)->execute("users_updated", "ai", "", "", "", 0);
+          }
+          id(access_enrolling) = (id(access_enrolling) & ~1) | (sensor->is_enrolling() ? 1 : 0);
+          id(access_scanning) = sensor->is_scanning();
+          id(access_refresh_state)->execute();
+
+text_sensor:
+  - platform: template
+    id: ai_recognized_user
+    name: ${name_ai_user}
+    icon: mdi:account
+  - platform: template
+    id: ai_qr_code
+    name: ${name_ai_qr}
+    icon: mdi:qrcode
+
+sensor:
+  - platform: template
+    id: ai_recognized_uid
+    name: ${name_ai_uid}
+    icon: mdi:identifier
+    accuracy_decimals: 0
+  - platform: template
+    id: ai_user_count
+    name: ${name_ai_user_count}
+    icon: mdi:account-group
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
+binary_sensor:
+  - platform: template
+    id: ai_face_detected
+    name: ${name_ai_face_detected}
+    device_class: occupancy
+    icon: mdi:face-man
+  - platform: template
+    id: ai_online
+    name: ${name_ai_online}
+    device_class: connectivity
+    entity_category: diagnostic
+
+button:
+  - platform: template
+    name: ${name_ai_start}
+    icon: mdi:face-recognition
+    on_press:
+      - lambda: id(ai10_sensor)->start_session(${ai10_scan_seconds});
+  - platform: template
+    name: ${name_ai_stop}
+    icon: mdi:stop-circle-outline
+    on_press:
+      - lambda: id(ai10_sensor)->stop_recognition();
+  - platform: template
+    name: ${name_ai_scan_qr}
+    icon: mdi:qrcode-scan
+    on_press:
+      - lambda: id(ai10_sensor)->scan_qr_code(15);
+  - platform: template
+    name: ${name_ai_refresh}
+    icon: mdi:account-multiple
+    entity_category: config
+    on_press:
+      - lambda: id(ai10_sensor)->refresh_users();
+  - platform: template
+    name: ${name_ai_reset}
+    icon: mdi:restart
+    entity_category: config
+    on_press:
+      - lambda: id(ai10_sensor)->send_reset();

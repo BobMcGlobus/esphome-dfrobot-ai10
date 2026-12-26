@@ -1,0 +1,12 @@
+{
+  "domain": "access_panel",
+  "name": "Access Panel",
+  "codeowners": ["@BobMcGlobus"],
+  "config_flow": true,
+  "dependencies": ["esphome", "frontend", "http", "websocket_api"],
+  "documentation": "https://github.com/BobMcGlobus/esphome-dfrobot-ai10",
+  "integration_type": "device",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/BobMcGlobus/esphome-dfrobot-ai10/issues",
+  "version": "2.0.0"
+}

@@ -1,0 +1,40 @@
+# The complete panel as a Linux program, talking to the simulated sensors in
+# simulator.py.
+substitutions:
+  ai10_port: /tmp/access-panel-ai10
+  fingerprint_port: /tmp/access-panel-fingerprint
+  fp_enroll_timeout: 4s
+
+esphome:
+  name: test-panel
+  friendly_name: Test Panel
+  libraries:
+    # Straight from GitHub, so the test build does not need the PlatformIO registry
+    - bblanchon/ArduinoJson=https://github.com/bblanchon/ArduinoJson.git#v7.4.3
+
+host:
+  mac_address: "02:00:00:00:00:01"
+
+logger:
+  level: DEBUG
+
+api:
+  port: 6153
+
+external_components:
+  - source:
+      type: local
+      path: ../../components
+
+packages:
+  core: !include ../../packages/core.yaml
+  ai10: !include ../../packages/ai10.yaml
+  fingerprint: !include ../../packages/fingerprint.yaml
+
+uart:
+  - id: uart_ai10
+    port: ${ai10_port}
+    baud_rate: 115200
+  - id: uart_fingerprint
+    port: ${fingerprint_port}
+    baud_rate: 57600

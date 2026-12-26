@@ -1,505 +1,810 @@
 #include "dfrobot_ai10.h"
 
+#include <algorithm>
+#include <cinttypes>
+#include <cstring>
+
 namespace esphome {
 namespace dfrobot_ai10 {
 
 static const char *const TAG = "dfrobot_ai10";
 
-void DFRobotAI10Component::setup() {
-  ESP_LOGI(TAG, "SEN0677 AI Vision Sensor — initializing...");
-  // Boot-up delay (datasheet requirement: 900ms–2.5s)
-  // This is in setup(), so blocking here is acceptable and safer for init sequence.
-  delay(3000);
+static const uint32_t BOOT_DELAY_MS = 3000;       // Datasheet: the sensor needs 0.9 - 2.5 s after power-up
+static const uint32_t RESET_TIMEOUT_MS = 1500;    // Per attempt
+static const uint8_t RESET_ATTEMPTS = 3;
+static const uint32_t COMMAND_TIMEOUT_MS = 3000;  // Commands that answer immediately
+static const uint32_t USER_INFO_TIMEOUT_MS = 1000;
+static const uint32_t REPLY_MARGIN_MS = 3000;     // Added to timeouts the sensor keeps itself
+static const uint32_t STOP_SETTLE_MS = 1500;
+static const uint32_t PARSER_TIMEOUT_MS = 250;
+static const uint8_t VERIFY_CHUNK_S = 30;         // Longest single verify command, re-armed as needed
+static const uint32_t REARM_DELAY_MS = 250;
+static const uint32_t ERROR_RETRY_MS = 5000;
+static const uint32_t REJECT_THROTTLE_MS = 3000;
+static const uint32_t REJECT_REARM_MS = 2000;
+static const uint16_t MAX_PAYLOAD = 280;
+static const size_t MAX_QUEUE = 8;
 
-  // Send initial reset (mirrors Arduino library begin())
-  this->send_reset();
-  this->setup_done_ = true;
-  ESP_LOGI(TAG, "SEN0677 reset sent, waiting for reply...");
+static const uint8_t NID_FACE_LEFT = 0x0A;
+
+/// Position hints while enrolling. The SEN0677 shares its command and result codes with a common family of
+/// UART face modules; the state values follow that family's documentation. Unknown values are not reported.
+static const char *state_to_hint(uint8_t state) {
+  switch (state) {
+    case 0x00:
+    case 0x80:
+      return "hold";
+    case 1:
+      return "not_visible";
+    case 2:
+      return "too_high";
+    case 3:
+      return "too_low";
+    case 4:
+      return "too_left";
+    case 5:
+      return "too_right";
+    case 6:
+      return "too_far";
+    case 7:
+      return "too_close";
+    case 8:
+    case 9:
+    case 10:
+      return "covered";
+    default:
+      return nullptr;
+  }
+}
+
+/// Cut to the 31 bytes the sensor can store without splitting a UTF-8 character.
+static std::string fit_name(const std::string &name) {
+  if (name.size() <= MAX_NAME_LENGTH)
+    return name;
+  size_t end = MAX_NAME_LENGTH;
+  while (end > 0 && (static_cast<uint8_t>(name[end]) & 0xC0) == 0x80)
+    end--;
+  return name.substr(0, end);
+}
+
+static std::string read_name(const uint8_t *data) {
+  char name[33];
+  memcpy(name, data, 32);
+  name[32] = '\0';
+  return std::string(name);
+}
+
+// ===== Component =====
+
+void DFRobotAI10Component::setup() {
+  this->set_timeout("boot", BOOT_DELAY_MS, [this]() {
+    this->ready_ = true;
+    this->refresh_users();
+  });
 }
 
 void DFRobotAI10Component::dump_config() {
   ESP_LOGCONFIG(TAG, "DFRobot AI10 (SEN0677):");
-  ESP_LOGCONFIG(TAG, "  Protocol: SyncWord=0xEF 0xAA, XOR checksum");
-  this->check_uart_settings(115200);
+  ESP_LOGCONFIG(TAG, "  Online: %s", YESNO(this->online_));
+  ESP_LOGCONFIG(TAG, "  Enrolled users: %u", static_cast<unsigned>(this->users_.size()));
 }
 
 void DFRobotAI10Component::loop() {
-  // Read bytes one-by-one and feed into state machine parser
+  const uint32_t now = millis();
+
+  if (this->parser_state_ != STATE_WAIT_SYNC_H && now - this->last_byte_ms_ > PARSER_TIMEOUT_MS) {
+    // A lost byte must not swallow the packets that follow
+    this->parser_state_ = STATE_WAIT_SYNC_H;
+  }
   while (this->available()) {
     uint8_t byte;
-    this->read_byte(&byte);
-
-    switch (this->parser_state_) {
-      case STATE_WAIT_SYNC_H:
-        if (byte == SYNC_H) {
-          this->parser_state_ = STATE_WAIT_SYNC_L;
-        }
-        break;
-
-      case STATE_WAIT_SYNC_L:
-        if (byte == SYNC_L) {
-          this->parser_state_ = STATE_READ_HEADER;
-          this->header_pos_ = 0;
-        } else if (byte == SYNC_H) {
-          // Another 0xEF — stay in WAIT_SYNC_L
-        } else {
-          this->parser_state_ = STATE_WAIT_SYNC_H;
-        }
-        break;
-
-      case STATE_READ_HEADER:
-        this->header_buf_[this->header_pos_++] = byte;
-        if (this->header_pos_ >= 3) {
-          // Header complete: msg_id(1) + lenH(1) + lenL(1)
-          this->payload_len_ = (this->header_buf_[1] << 8) | this->header_buf_[2];
-          this->payload_pos_ = 0;
-
-          if (this->payload_len_ > 280) {
-            ESP_LOGW(TAG, "Payload too large: %d bytes, resetting parser", this->payload_len_);
-            this->parser_state_ = STATE_WAIT_SYNC_H;
-          } else {
-            this->parser_state_ = STATE_READ_PAYLOAD;
-          }
-        }
-        break;
-
-      case STATE_READ_PAYLOAD:
-        this->payload_buf_[this->payload_pos_++] = byte;
-        if (this->payload_pos_ >= this->payload_len_ + 1) {
-          // Packet complete — verify XOR checksum
-          uint8_t xor_calc = 0;
-          for (uint8_t i = 0; i < 3; i++) xor_calc ^= this->header_buf_[i];
-          for (uint16_t i = 0; i < this->payload_len_; i++) xor_calc ^= this->payload_buf_[i];
-
-          uint8_t xor_recv = this->payload_buf_[this->payload_len_];
-
-          if (xor_calc == xor_recv) {
-            uint8_t msg_id = this->header_buf_[0];
-            // ESP_LOGV(TAG, "Packet received: MsgID=0x%02X, Len=%d, XOR OK", msg_id, this->payload_len_);
-            this->process_packet_(msg_id, this->payload_buf_, this->payload_len_);
-          } else {
-            ESP_LOGW(TAG, "XOR checksum mismatch! calc=0x%02X recv=0x%02X", xor_calc, xor_recv);
-          }
-          this->parser_state_ = STATE_WAIT_SYNC_H;
-        }
-        break;
-    }
+    if (!this->read_byte(&byte))
+      break;
+    this->last_byte_ms_ = now;
+    this->parse_byte_(byte);
   }
 
-  // Status log every 10 seconds
-  uint32_t now = millis();
-  if (this->setup_done_ && now - this->last_status_log_ > 10000) {
-    this->last_status_log_ = now;
-    ESP_LOGD(TAG, "Parser state: %s, last result: %s",
-             this->parser_state_ == STATE_WAIT_SYNC_H ? "IDLE" : "RECEIVING",
-             result_to_str_(this->last_result_));
-  }
+  if (!this->ready_)
+    return;
+  this->check_deadline_();
+  this->schedule_();
 }
 
-// ===== Public API (Non-blocking State Machine) =====
+// ===== Commands =====
 
-void DFRobotAI10Component::send_reset() {
-  // Directly send reset packet
-  uint8_t data[] = {CMD_RESET, 0x00, 0x00};
-  this->send_packet_(data, sizeof(data));
-  ESP_LOGI(TAG, "CMD: RESET (0x10)");
+void DFRobotAI10Component::start_recognition(uint32_t timeout, bool continuous) {
+  if (!this->verify_wanted_) {
+    this->clear_recognition_();
+    this->retry_after_ms_ = 0;
+  }
+  this->verify_wanted_ = true;
+  this->verify_continuous_ = continuous;
+  this->verify_start_ = millis();
+  this->verify_duration_ = timeout * 1000;
+  ESP_LOGD(TAG, "Scan requested for %" PRIu32 " s (continuous=%d)", timeout, continuous);
 }
 
 void DFRobotAI10Component::stop_recognition() {
-  ESP_LOGI(TAG, "STOP recognition requested");
+  ESP_LOGD(TAG, "Scan stop requested");
+  this->verify_wanted_ = false;  // schedule_() stops a running verify
+  this->clear_recognition_();
+  this->queue_.erase(std::remove_if(this->queue_.begin(), this->queue_.end(),
+                                    [](const Operation &op) { return op.op == Op::SCAN_QR; }),
+                     this->queue_.end());
+  if (this->active_.op == Op::SCAN_QR)
+    this->begin_(Operation{Op::STOP});
+}
 
-  // Clear local state IMMEDIATELY so HA/UI reflects "stopped" without waiting
-  // for the sensor to actually acknowledge. The sensor may still finish its
-  // current frame, but from the outside everything is already reset.
+void DFRobotAI10Component::enroll_user(uint8_t admin, const std::string &name, uint8_t timeout) {
+  if (this->is_enrolling()) {
+    ESP_LOGW(TAG, "Enrollment already running, ignoring '%s'", name.c_str());
+    return;
+  }
+  if (name.empty()) {
+    this->on_enroll_failed_.call(result_to_str(RES_FAILED_INVALID_PARAM));
+    return;
+  }
+  Operation op;
+  op.op = Op::ENROLL;
+  op.admin = admin;
+  op.name = fit_name(name);
+  op.timeout = timeout;
+  this->enqueue_(std::move(op));
+}
+
+void DFRobotAI10Component::cancel_enroll() {
+  if (!this->is_enrolling())
+    return;
+  this->queue_.erase(std::remove_if(this->queue_.begin(), this->queue_.end(),
+                                    [](const Operation &op) { return op.op == Op::ENROLL; }),
+                     this->queue_.end());
+  if (this->active_.op == Op::ENROLL)
+    this->begin_(Operation{Op::STOP});
+  this->on_enroll_failed_.call(result_to_str(RES_CANCELLED));
+}
+
+void DFRobotAI10Component::delete_user(uint16_t uid) {
+  Operation op;
+  op.op = Op::DELETE_USER;
+  op.uid = uid;
+  this->enqueue_(std::move(op));
+}
+
+void DFRobotAI10Component::delete_all_users() { this->enqueue_(Operation{Op::DELETE_ALL}); }
+
+void DFRobotAI10Component::refresh_users() {
+  for (const auto &op : this->queue_) {
+    if (op.op == Op::LIST_USERS)
+      return;
+  }
+  this->enqueue_(Operation{Op::LIST_USERS});
+}
+
+void DFRobotAI10Component::scan_qr_code(uint8_t timeout) {
+  Operation op;
+  op.op = Op::SCAN_QR;
+  op.timeout = timeout;
+  this->enqueue_(std::move(op));
+}
+
+void DFRobotAI10Component::send_reset() {
+  const bool was_enrolling = this->is_enrolling();
+  this->queue_.clear();
+  this->verify_wanted_ = false;
+  this->clear_recognition_();
+  this->begin_(Operation{Op::STOP});
+  if (was_enrolling)
+    this->on_enroll_failed_.call(result_to_str(RES_CANCELLED));
+}
+
+bool DFRobotAI10Component::is_enrolling() const {
+  if (this->active_.op == Op::ENROLL)
+    return true;
+  return std::any_of(this->queue_.begin(), this->queue_.end(),
+                     [](const Operation &op) { return op.op == Op::ENROLL; });
+}
+
+// ===== Scheduler =====
+//
+// Every operation starts with a RESET; the command itself follows once the sensor confirmed it. Commands wait in a
+// queue. Scanning is not queued: it is a standing wish that is paused for commands and resumed afterwards.
+
+void DFRobotAI10Component::enqueue_(Operation op) {
+  if (this->queue_.size() >= MAX_QUEUE) {
+    ESP_LOGW(TAG, "Command queue full, dropping command");
+    if (op.op == Op::ENROLL)
+      this->on_enroll_failed_.call(result_to_str(RES_REJECTED));
+    return;
+  }
+  this->queue_.push_back(std::move(op));
+}
+
+bool DFRobotAI10Component::verify_time_left_(uint32_t *ms) const {
+  if (this->verify_duration_ == 0) {
+    *ms = VERIFY_CHUNK_S * 1000UL;
+    return true;
+  }
+  const uint32_t elapsed = millis() - this->verify_start_;
+  if (elapsed >= this->verify_duration_)
+    return false;
+  *ms = this->verify_duration_ - elapsed;
+  return true;
+}
+
+void DFRobotAI10Component::schedule_() {
+  uint32_t left;
+  if (this->verify_wanted_ && !this->verify_time_left_(&left)) {
+    ESP_LOGD(TAG, "Scan time is over");
+    this->verify_wanted_ = false;
+  }
+
+  if (this->active_.op != Op::NONE && this->active_.op != Op::VERIFY)
+    return;
+  if ((this->active_.op == Op::VERIFY || this->verify_on_sensor_) &&
+      (!this->verify_wanted_ || !this->queue_.empty())) {
+    // RESET alone does not end a running continuous verify, so it is always stopped explicitly
+    this->begin_(Operation{Op::STOP});
+    return;
+  }
+  if (this->active_.op == Op::VERIFY)
+    return;
+
+  if (!this->queue_.empty()) {
+    Operation op = std::move(this->queue_.front());
+    this->queue_.pop_front();
+    this->begin_(std::move(op));
+    return;
+  }
+
+  if (!this->verify_wanted_)
+    return;
+  if (this->retry_after_ms_ != 0) {
+    if (millis() - this->retry_after_start_ < this->retry_after_ms_)
+      return;
+    this->retry_after_ms_ = 0;
+  }
+  Operation op;
+  op.op = Op::VERIFY;
+  op.timeout = std::min<uint32_t>((left + 999) / 1000, VERIFY_CHUNK_S);
+  this->begin_(std::move(op));
+}
+
+void DFRobotAI10Component::begin_(Operation op) {
+  this->active_ = std::move(op);
+  this->phase_ = Phase::RESET;
+  this->reset_attempts_ = 0;
+  this->send_op_reset_();
+}
+
+void DFRobotAI10Component::send_op_reset_() {
+  this->reset_attempts_++;
+  const uint8_t data[] = {CMD_RESET, 0x00, 0x00};
+  this->send_packet_(data, sizeof(data));
+  this->set_deadline_(RESET_TIMEOUT_MS);
+}
+
+void DFRobotAI10Component::set_deadline_(uint32_t ms) {
+  this->deadline_start_ = millis();
+  this->deadline_ms_ = ms;
+}
+
+void DFRobotAI10Component::run_active_() {
+  this->phase_ = Phase::RUN;
+  const Operation &op = this->active_;
+
+  switch (op.op) {
+    case Op::VERIFY:
+      this->rearm_if_silent_ = false;
+      this->verify_on_sensor_ = true;
+      this->send_verify_(this->verify_continuous_, op.timeout);
+      this->set_deadline_(op.timeout * 1000UL + REPLY_MARGIN_MS);
+      break;
+
+    case Op::STOP:
+      // There is no abort command. A one second one-shot verify replaces the running one and ends by itself.
+      this->send_verify_(false, 1);
+      this->phase_ = Phase::STOP_SETTLE;
+      this->set_deadline_(STOP_SETTLE_MS);
+      break;
+
+    case Op::SCAN_QR: {
+      const uint8_t data[] = {CMD_SCAN_QR_CODE, 0x00, 0x01, op.timeout};
+      this->send_packet_(data, sizeof(data));
+      this->set_deadline_(op.timeout * 1000UL + REPLY_MARGIN_MS);
+      break;
+    }
+
+    case Op::ENROLL: {
+      // admin(1) + name(32) + face direction(1) + timeout(1)
+      uint8_t data[3 + 35] = {CMD_ENROLL_SINGLE, 0x00, 35};
+      data[3] = op.admin;
+      memcpy(&data[4], op.name.data(), std::min(op.name.size(), MAX_NAME_LENGTH));
+      data[36] = 0x00;
+      data[37] = op.timeout;
+      this->last_hint_ = 0xFF;
+      this->send_packet_(data, sizeof(data));
+      this->set_deadline_(op.timeout * 1000UL + REPLY_MARGIN_MS);
+      ESP_LOGI(TAG, "Enrolling '%s' (timeout %u s)", op.name.c_str(), op.timeout);
+      break;
+    }
+
+    case Op::DELETE_USER: {
+      const uint8_t data[] = {CMD_DEL_USER, 0x00, 0x02, static_cast<uint8_t>(op.uid >> 8),
+                              static_cast<uint8_t>(op.uid & 0xFF)};
+      this->send_packet_(data, sizeof(data));
+      this->set_deadline_(COMMAND_TIMEOUT_MS);
+      break;
+    }
+
+    case Op::DELETE_ALL: {
+      const uint8_t data[] = {CMD_DEL_ALL_USER, 0x00, 0x00};
+      this->send_packet_(data, sizeof(data));
+      this->set_deadline_(COMMAND_TIMEOUT_MS);
+      break;
+    }
+
+    case Op::LIST_USERS: {
+      this->pending_uids_.clear();
+      this->pending_users_.clear();
+      this->pending_index_ = 0;
+      const uint8_t data[] = {CMD_GET_ALL_USERID, 0x00, 0x01, 0x00};
+      this->send_packet_(data, sizeof(data));
+      this->set_deadline_(COMMAND_TIMEOUT_MS);
+      break;
+    }
+
+    case Op::NONE:
+      break;
+  }
+}
+
+void DFRobotAI10Component::check_deadline_() {
+  if (this->active_.op == Op::NONE || millis() - this->deadline_start_ < this->deadline_ms_)
+    return;
+
+  switch (this->phase_) {
+    case Phase::RESET:
+      if (this->reset_attempts_ < RESET_ATTEMPTS) {
+        this->send_op_reset_();
+        return;
+      }
+      if (this->online_ || this->last_result_ == 0xFF)
+        ESP_LOGW(TAG, "Sensor does not respond");
+      this->online_ = false;
+      this->finish_(RES_NO_RESPONSE);
+      return;
+
+    case Phase::STOP_SETTLE: {
+      const uint8_t data[] = {CMD_RESET, 0x00, 0x00};
+      this->send_packet_(data, sizeof(data));
+      this->finish_(RES_SUCCESS);
+      return;
+    }
+
+    case Phase::RUN:
+      if (this->active_.op == Op::LIST_USERS && this->pending_index_ < this->pending_uids_.size()) {
+        // Better a user without a name than no list at all
+        this->pending_users_.push_back(User{this->pending_uids_[this->pending_index_], "", false});
+        this->pending_index_++;
+        this->send_user_info_request_();
+        return;
+      }
+      this->finish_(this->active_.op == Op::VERIFY ? RES_FAILED_TIMEOUT : RES_NO_RESPONSE);
+      return;
+  }
+}
+
+void DFRobotAI10Component::finish_(uint8_t result) {
+  const Operation done = std::move(this->active_);
+  this->active_ = Operation{};
+  this->last_result_ = result;
+
+  switch (done.op) {
+    case Op::VERIFY:
+      this->face_detected_ = false;
+      if (!this->verify_continuous_)
+        this->verify_wanted_ = false;
+      this->retry_after_start_ = millis();
+      this->retry_after_ms_ =
+          (result == RES_FAILED_TIMEOUT || result == RES_ABORTED || result == RES_SUCCESS) ? REARM_DELAY_MS
+                                                                                           : ERROR_RETRY_MS;
+      break;
+
+    case Op::STOP:
+      this->verify_on_sensor_ = false;
+      break;
+
+    case Op::ENROLL:
+      if (result != RES_SUCCESS) {
+        ESP_LOGW(TAG, "Enrolling '%s' failed: %s", done.name.c_str(), result_to_str(result));
+        this->on_enroll_failed_.call(result_to_str(result));
+      }
+      break;
+
+    case Op::LIST_USERS:
+      if (result == RES_SUCCESS) {
+        this->users_ = std::move(this->pending_users_);
+        this->pending_users_.clear();
+        this->users_loaded_ = true;
+        ESP_LOGI(TAG, "%u enrolled user(s)", static_cast<unsigned>(this->users_.size()));
+        this->on_users_updated_.call();
+      } else {
+        ESP_LOGW(TAG, "Reading the user list failed: %s", result_to_str(result));
+      }
+      break;
+
+    case Op::DELETE_USER:
+    case Op::DELETE_ALL:
+      if (result != RES_SUCCESS)
+        ESP_LOGW(TAG, "Deleting failed: %s", result_to_str(result));
+      break;
+
+    default:
+      break;
+  }
+}
+
+// ===== Protocol: sending =====
+
+void DFRobotAI10Component::send_packet_(const uint8_t *data, size_t len) {
+  uint8_t checksum = 0;
+  for (size_t i = 0; i < len; i++)
+    checksum ^= data[i];
+  const uint8_t sync[2] = {SYNC_H, SYNC_L};
+  this->write_array(sync, sizeof(sync));
+  this->write_array(data, len);
+  this->write_byte(checksum);
+  ESP_LOGV(TAG, "TX cmd=0x%02X len=%u", data[0], static_cast<unsigned>(len));
+}
+
+void DFRobotAI10Component::send_verify_(bool continuous, uint8_t timeout) {
+  const uint8_t data[] = {CMD_VERIFY, 0x00, 0x02, static_cast<uint8_t>(continuous ? 1 : 0), timeout};
+  this->send_packet_(data, sizeof(data));
+}
+
+void DFRobotAI10Component::send_user_info_request_() {
+  if (this->pending_index_ >= this->pending_uids_.size()) {
+    this->finish_(RES_SUCCESS);
+    return;
+  }
+  const uint16_t uid = this->pending_uids_[this->pending_index_];
+  const uint8_t data[] = {CMD_GET_USER_INFO, 0x00, 0x02, static_cast<uint8_t>(uid >> 8),
+                          static_cast<uint8_t>(uid & 0xFF)};
+  this->send_packet_(data, sizeof(data));
+  this->set_deadline_(USER_INFO_TIMEOUT_MS);
+}
+
+// ===== Protocol: receiving =====
+//
+// [0xEF][0xAA][MsgID][LenH][LenL][payload...][XOR]
+
+void DFRobotAI10Component::parse_byte_(uint8_t byte) {
+  switch (this->parser_state_) {
+    case STATE_WAIT_SYNC_H:
+      if (byte == SYNC_H)
+        this->parser_state_ = STATE_WAIT_SYNC_L;
+      break;
+
+    case STATE_WAIT_SYNC_L:
+      if (byte == SYNC_L) {
+        this->parser_state_ = STATE_READ_HEADER;
+        this->header_pos_ = 0;
+      } else if (byte != SYNC_H) {
+        this->parser_state_ = STATE_WAIT_SYNC_H;
+      }
+      break;
+
+    case STATE_READ_HEADER:
+      this->header_buf_[this->header_pos_++] = byte;
+      if (this->header_pos_ < 3)
+        break;
+      this->payload_len_ = (this->header_buf_[1] << 8) | this->header_buf_[2];
+      this->payload_pos_ = 0;
+      if (this->payload_len_ > MAX_PAYLOAD) {
+        ESP_LOGW(TAG, "Payload too large (%u bytes), dropping packet", this->payload_len_);
+        this->parser_state_ = STATE_WAIT_SYNC_H;
+      } else {
+        this->parser_state_ = STATE_READ_PAYLOAD;
+      }
+      break;
+
+    case STATE_READ_PAYLOAD: {
+      this->payload_buf_[this->payload_pos_++] = byte;
+      if (this->payload_pos_ < this->payload_len_ + 1)
+        break;
+      this->parser_state_ = STATE_WAIT_SYNC_H;
+
+      uint8_t checksum = 0;
+      for (uint8_t b : this->header_buf_)
+        checksum ^= b;
+      for (uint16_t i = 0; i < this->payload_len_; i++)
+        checksum ^= this->payload_buf_[i];
+      if (checksum != this->payload_buf_[this->payload_len_]) {
+        ESP_LOGW(TAG, "Checksum mismatch, dropping packet");
+        break;
+      }
+
+      const uint8_t msg_id = this->header_buf_[0];
+      if (msg_id == MID_REPLY) {
+        this->handle_reply_(this->payload_buf_, this->payload_len_);
+      } else if (msg_id == MID_NOTE) {
+        this->handle_note_(this->payload_buf_, this->payload_len_);
+      } else {
+        ESP_LOGD(TAG, "Unknown message 0x%02X (%u bytes)", msg_id, this->payload_len_);
+      }
+      break;
+    }
+  }
+}
+
+void DFRobotAI10Component::handle_reply_(const uint8_t *payload, uint16_t len) {
+  if (len < 2)
+    return;
+  const uint8_t cmd = payload[0];
+  const uint8_t result = payload[1];
+  const uint8_t *data = payload + 2;
+  const uint16_t data_len = len - 2;
+
+  if (!this->online_)
+    ESP_LOGI(TAG, "Sensor is online");
+  this->online_ = true;
+  ESP_LOGD(TAG, "Reply cmd=0x%02X: %s", cmd, result_to_str(result));
+
+  if (cmd == CMD_VERIFY && (result == RES_FAILED_TIMEOUT || result == RES_ABORTED))
+    this->verify_on_sensor_ = false;
+
+  if (this->active_.op == Op::NONE)
+    return;
+
+  if (this->phase_ == Phase::RESET) {
+    // Anything but the confirmation belongs to an operation that is over
+    if (cmd == CMD_RESET && result == RES_SUCCESS)
+      this->run_active_();
+    return;
+  }
+
+  if (this->phase_ == Phase::STOP_SETTLE) {
+    // A match that slips in here was not asked for any more and must not count
+    if (cmd == CMD_VERIFY && result != RES_SUCCESS)
+      this->set_deadline_(0);
+    return;
+  }
+
+  switch (this->active_.op) {
+    case Op::VERIFY:
+      if (cmd == CMD_VERIFY) {
+        this->handle_verify_reply_(result, data, data_len);
+      } else if (cmd == CMD_SCAN_QR_CODE && result == RES_SUCCESS) {
+        this->handle_qr_(data, data_len);
+      }
+      break;
+
+    case Op::SCAN_QR:
+      if (cmd != CMD_SCAN_QR_CODE)
+        break;
+      this->finish_(result);
+      if (result == RES_SUCCESS)
+        this->handle_qr_(data, data_len);
+      break;
+
+    case Op::ENROLL: {
+      if (cmd != CMD_ENROLL_SINGLE)
+        break;
+      if (result != RES_SUCCESS || data_len < 2) {
+        this->finish_(result != RES_SUCCESS ? result : RES_FAILED_UNKNOWN);
+        break;
+      }
+      const uint16_t uid = (data[0] << 8) | data[1];
+      User user{uid, this->active_.name, this->active_.admin != 0};
+      this->finish_(RES_SUCCESS);
+      this->users_.erase(std::remove_if(this->users_.begin(), this->users_.end(),
+                                        [uid](const User &u) { return u.uid == uid; }),
+                         this->users_.end());
+      this->users_.push_back(user);
+      ESP_LOGI(TAG, "Enrolled '%s' as %s, uid %u", user.name.c_str(), type_to_str(user.type()), uid);
+      this->on_enrolled_.call(user.name, uid);
+      this->on_users_updated_.call();
+      break;
+    }
+
+    case Op::DELETE_USER:
+    case Op::DELETE_ALL: {
+      const bool all = this->active_.op == Op::DELETE_ALL;
+      if (cmd != (all ? CMD_DEL_ALL_USER : CMD_DEL_USER))
+        break;
+      const uint16_t uid = this->active_.uid;
+      // "Unknown user" means it is gone, which is what was asked for
+      const bool gone = result == RES_SUCCESS || result == RES_FAILED_UNKNOWN_USER;
+      this->finish_(gone ? RES_SUCCESS : result);
+      if (!gone)
+        break;
+      this->users_.erase(std::remove_if(this->users_.begin(), this->users_.end(),
+                                        [uid, all](const User &u) { return all || u.uid == uid; }),
+                         this->users_.end());
+      this->on_users_updated_.call();
+      break;
+    }
+
+    case Op::LIST_USERS:
+      this->handle_list_reply_(cmd, result, data, data_len);
+      break;
+
+    default:
+      break;
+  }
+}
+
+void DFRobotAI10Component::handle_verify_reply_(uint8_t result, const uint8_t *data, uint16_t len) {
+  if (!this->verify_wanted_)
+    return;
+
+  if (result == RES_SUCCESS) {
+    // uid(2) + name(32) + admin(1)
+    if (len < 35) {
+      ESP_LOGW(TAG, "Match without user data ignored (%u bytes)", len);
+      return;
+    }
+    this->last_uid_ = (data[0] << 8) | data[1];
+    this->last_user_name_ = read_name(&data[2]);
+    this->last_type_ = this->last_uid_ > MAX_FACE_UID ? TYPE_PALM : TYPE_FACE;
+    this->last_result_ = result;
+    this->recognized_ = true;
+    ESP_LOGI(TAG, "Recognized '%s' (%s, uid %u)", this->last_user_name_.c_str(), type_to_str(this->last_type_),
+             this->last_uid_);
+    if (this->verify_continuous_) {
+      this->rearm_if_silent_ = false;
+      this->set_deadline_(this->active_.timeout * 1000UL + REPLY_MARGIN_MS);
+    } else {
+      this->verify_on_sensor_ = false;
+      this->finish_(RES_SUCCESS);
+    }
+    this->on_recognized_.call(this->last_user_name_, this->last_uid_);
+    return;
+  }
+
+  this->clear_recognition_();
+  this->last_result_ = result;
+
+  const bool rejected =
+      result == RES_FAILED_UNKNOWN_USER || result == RES_FAILED_LIVE_CHECK || result == RES_REJECTED;
+  if (!rejected || !this->verify_continuous_) {
+    this->verify_on_sensor_ = false;
+    this->finish_(result);
+  } else {
+    // Not every rejection ends a continuous verify. If nothing follows, it is started again.
+    this->rearm_if_silent_ = true;
+    this->set_deadline_(REJECT_REARM_MS);
+  }
+
+  if (!rejected)
+    return;
+  const uint32_t now = millis();
+  if (result == this->last_reject_result_ && now - this->last_reject_ms_ < REJECT_THROTTLE_MS)
+    return;
+  this->last_reject_result_ = result;
+  this->last_reject_ms_ = now;
+  this->on_rejected_.call(result_to_str(result));
+}
+
+void DFRobotAI10Component::handle_list_reply_(uint8_t cmd, uint8_t result, const uint8_t *data, uint16_t len) {
+  if (cmd == CMD_GET_ALL_USERID) {
+    if (result != RES_SUCCESS || len < 1) {
+      this->finish_(result != RES_SUCCESS ? result : RES_FAILED_UNKNOWN);
+      return;
+    }
+    const uint8_t count = data[0];
+    for (uint16_t i = 0; i < count && 2 + i * 2 < len; i++)
+      this->pending_uids_.push_back((data[1 + i * 2] << 8) | data[2 + i * 2]);
+    this->send_user_info_request_();
+    return;
+  }
+
+  if (cmd != CMD_GET_USER_INFO || this->pending_index_ >= this->pending_uids_.size())
+    return;
+  User user{this->pending_uids_[this->pending_index_], "", false};
+  if (result == RES_SUCCESS && len >= 35) {
+    const uint16_t uid = (data[0] << 8) | data[1];
+    if (uid != user.uid)
+      return;  // Late answer to an earlier request
+    user.name = read_name(&data[2]);
+    user.admin = data[34] != 0;
+  }
+  this->pending_users_.push_back(std::move(user));
+  this->pending_index_++;
+  this->send_user_info_request_();
+}
+
+void DFRobotAI10Component::handle_qr_(const uint8_t *data, uint16_t len) {
+  // The sensor pads the text with zero bytes
+  const auto *end = static_cast<const uint8_t *>(memchr(data, 0, len));
+  this->last_qr_data_ = std::string(reinterpret_cast<const char *>(data), end != nullptr ? end - data : len);
+  if (this->last_qr_data_.empty())
+    return;
+  this->last_type_ = TYPE_QR;
+  ESP_LOGI(TAG, "QR code read (%u characters)", static_cast<unsigned>(this->last_qr_data_.size()));
+  this->on_qr_scanned_.call(this->last_qr_data_);
+}
+
+void DFRobotAI10Component::handle_note_(const uint8_t *payload, uint16_t len) {
+  if (len >= 17) {
+    // nid(1) + state(2) + left(2) + top(2) + right(2) + bottom(2) + yaw(2) + pitch(2) + roll(2)
+    // All known states fit into one byte, so take whichever half is set
+    const uint8_t state = payload[1] != 0 ? payload[1] : payload[2];
+    this->face_detected_ = state == 0x00 || state == 0x80;
+    ESP_LOGV(TAG, "Note nid=%u state=0x%02X", payload[0], state);
+
+    if (this->active_.op == Op::VERIFY && this->phase_ == Phase::RUN && this->rearm_if_silent_)
+      this->set_deadline_(REJECT_REARM_MS);  // Still looking at someone, no need to start again
+    if (this->active_.op == Op::ENROLL && this->phase_ == Phase::RUN && state != this->last_hint_) {
+      this->last_hint_ = state;
+      const char *hint = state_to_hint(state);
+      if (hint != nullptr)
+        this->on_enroll_progress_.call(hint);
+    }
+    return;
+  }
+
+  if (len >= 2 && payload[0] == NID_FACE_LEFT && payload[1] == 0x00) {
+    this->face_detected_ = false;
+    this->recognized_ = false;
+  }
+}
+
+void DFRobotAI10Component::clear_recognition_() {
   this->recognized_ = false;
   this->face_detected_ = false;
   this->last_uid_ = 0;
   this->last_user_name_.clear();
   this->last_type_ = TYPE_NONE;
-  this->pending_action_ = PENDING_NONE;
-  this->pending_cmd_ = 0;
-
-  // The SEN0677 accepts CMD_RESET during continuous verify and replies
-  // "success", but RESET does NOT actually abort the running verify — the
-  // IR camera keeps scanning. There is no dedicated abort command in the
-  // protocol. Workaround: override the long continuous verify with a new
-  // very-short one-shot verify (timeout=1s, continuous=false). The sensor
-  // replaces the active verify with the new one, which then self-terminates
-  // after 1 second. A final RESET afterwards returns the sensor to idle.
-  this->send_reset();
-  this->set_timeout("ai10_stop_override", 80, [this]() {
-    uint8_t data[] = {
-      CMD_VERIFY,
-      0x00, 0x02,
-      0x00,  // continuous = false
-      0x01   // timeout = 1 second
-    };
-    this->send_packet_(data, sizeof(data));
-    this->pending_cmd_ = CMD_VERIFY;
-    ESP_LOGI(TAG, "CMD: VERIFY override (stop) continuous=0 timeout=1s");
-  });
-  this->set_timeout("ai10_stop_final", 1500, [this]() {
-    this->send_reset();
-    this->recognized_ = false;
-    this->face_detected_ = false;
-  });
 }
 
-void DFRobotAI10Component::start_recognition(uint8_t timeout, bool continuous) {
-  if (this->pending_action_ != PENDING_NONE) return;
-  // Cancel any pending stop timers so they don't interfere with a fresh start
-  this->cancel_timeout("ai10_stop_override");
-  this->cancel_timeout("ai10_stop_final");
-  // Store intent and parameters, then trigger reset to clear previous state.
-  // The actual verify command will be sent in handle_reply_() after reset confirmation.
-  this->pending_action_ = PENDING_VERIFY;
-  this->stored_timeout_ = timeout;
-  this->stored_continuous_ = continuous;
-  this->send_reset();
-}
+// ===== Strings =====
 
-void DFRobotAI10Component::enroll_user(uint8_t admin, const char *name, uint8_t timeout) {
-  if (this->pending_action_ != PENDING_NONE) return;
-  this->pending_action_ = PENDING_ENROLL;
-  this->stored_admin_ = admin;
-  this->stored_name_ = name;
-  this->stored_timeout_ = timeout;
-  this->send_reset();
-}
-
-void DFRobotAI10Component::delete_user(uint16_t uid) {
-  if (this->pending_action_ != PENDING_NONE) return;
-  this->pending_action_ = PENDING_DELETE_USER;
-  this->stored_uid_ = uid;
-  this->send_reset();
-}
-
-void DFRobotAI10Component::delete_all_users() {
-  if (this->pending_action_ != PENDING_NONE) return;
-  this->pending_action_ = PENDING_DELETE_ALL;
-  this->send_reset();
-}
-
-void DFRobotAI10Component::get_all_user_ids() {
-  if (this->pending_action_ != PENDING_NONE) return;
-  this->pending_action_ = PENDING_GET_USERS;
-  this->send_reset();
-}
-
-void DFRobotAI10Component::scan_qr_code(uint8_t timeout) {
-  if (this->pending_action_ != PENDING_NONE) return;
-  this->pending_action_ = PENDING_SCAN_QR;
-  this->stored_timeout_ = timeout;
-  this->send_reset();
-}
-
-// ===== Internal Helper: Execute Pending Action =====
-
-void DFRobotAI10Component::execute_pending_action_() {
-  if (this->pending_action_ == PENDING_NONE) return;
-
-  switch (this->pending_action_) {
-    case PENDING_VERIFY: {
-      uint8_t data[] = {
-        CMD_VERIFY,
-        0x00, 0x02,
-        (uint8_t)(this->stored_continuous_ ? 0x01 : 0x00),
-        this->stored_timeout_
-      };
-      this->send_packet_(data, sizeof(data));
-      this->pending_cmd_ = CMD_VERIFY;
-      this->recognized_ = false; // Reset auth state on new verify start
-      ESP_LOGI(TAG, "CMD: VERIFY (0x12) continuous=%d timeout=%ds", this->stored_continuous_, this->stored_timeout_);
-      break;
-    }
-
-    case PENDING_ENROLL: {
-      ESP_LOGI(TAG, "CMD: ENROLL '%s' admin=%d timeout=%ds", 
-               this->stored_name_.c_str(), this->stored_admin_, this->stored_timeout_);
-      
-      EnrollData ed;
-      memset(&ed, 0, sizeof(ed));
-      ed.admin = this->stored_admin_;
-      strncpy((char *)ed.user_name, this->stored_name_.c_str(), 31);
-      ed.face_dir = 0x00;
-      ed.timeout = this->stored_timeout_;
-
-      uint16_t struct_size = sizeof(EnrollData);
-      std::vector<uint8_t> data;
-      data.push_back(CMD_ENROLL_SINGLE);
-      data.push_back((struct_size >> 8) & 0xFF);
-      data.push_back(struct_size & 0xFF);
-      for (uint16_t i = 0; i < struct_size; i++) {
-        data.push_back(((uint8_t *)&ed)[i]);
-      }
-      this->send_packet_(data.data(), data.size());
-      this->pending_cmd_ = CMD_ENROLL_SINGLE;
-      break;
-    }
-
-    case PENDING_DELETE_USER: {
-      uint8_t data[] = {
-        CMD_DEL_USER,
-        0x00, 0x02,
-        (uint8_t)((this->stored_uid_ >> 8) & 0xFF),
-        (uint8_t)(this->stored_uid_ & 0xFF)
-      };
-      this->send_packet_(data, sizeof(data));
-      this->pending_cmd_ = CMD_DEL_USER;
-      ESP_LOGI(TAG, "CMD: DELETE USER uid=%d", this->stored_uid_);
-      break;
-    }
-
-    case PENDING_DELETE_ALL: {
-      uint8_t data[] = {CMD_DEL_ALL_USER, 0x00, 0x00};
-      this->send_packet_(data, sizeof(data));
-      this->pending_cmd_ = CMD_DEL_ALL_USER;
-      ESP_LOGI(TAG, "CMD: DELETE ALL USERS");
-      break;
-    }
-
-    case PENDING_GET_USERS: {
-      uint8_t data[] = {CMD_GET_ALL_USERID, 0x00, 0x01, 0x00};
-      this->send_packet_(data, sizeof(data));
-      this->pending_cmd_ = CMD_GET_ALL_USERID;
-      ESP_LOGI(TAG, "CMD: GET ALL USER IDs");
-      break;
-    }
-
-    case PENDING_SCAN_QR: {
-      uint8_t data[] = {CMD_SCAN_QR_CODE, 0x00, 0x01, this->stored_timeout_};
-      this->send_packet_(data, sizeof(data));
-      this->pending_cmd_ = CMD_SCAN_QR_CODE;
-      ESP_LOGI(TAG, "CMD: SCAN QR CODE timeout=%ds", this->stored_timeout_);
-      break;
-    }
-    
+const char *DFRobotAI10Component::type_to_str(RecognitionType type) {
+  switch (type) {
+    case TYPE_FACE:
+      return "face";
+    case TYPE_PALM:
+      return "palm";
+    case TYPE_QR:
+      return "qr";
     default:
-      break;
-  }
-
-  // Clear pending action after execution
-  this->pending_action_ = PENDING_NONE;
-}
-
-// ===== Protocol Implementation =====
-
-void DFRobotAI10Component::send_packet_(const uint8_t *data, size_t len) {
-  uint8_t xor_check = xor_checksum_(data, len);
-
-  // Wire format: [SYNC_H][SYNC_L][data...][XOR]
-  uint8_t sync[2] = {SYNC_H, SYNC_L};
-  this->write_array(sync, 2);
-  this->write_array(data, len);
-  this->write_byte(xor_check);
-  this->flush();
-
-  // Debug log (hex string construction omitted for brevity/performance in standard log level)
-  if (len <= 8) {
-     // Only full hex dump for short packets
-     char buf[32] = {0};
-     for(size_t i=0; i<len; i++) sprintf(buf + i*3, "%02X ", data[i]);
-     ESP_LOGD(TAG, "TX: EF AA %s%02X", buf, xor_check);
-  } else {
-     ESP_LOGD(TAG, "TX: EF AA [Payload %d bytes] %02X", len, xor_check);
+      return "none";
   }
 }
 
-uint8_t DFRobotAI10Component::xor_checksum_(const uint8_t *data, size_t len) {
-  uint8_t xor_val = 0;
-  for (size_t i = 0; i < len; i++) {
-    xor_val ^= data[i];
-  }
-  return xor_val;
-}
-
-void DFRobotAI10Component::process_packet_(uint8_t msg_id, const uint8_t *payload, uint16_t len) {
-  if (msg_id == MID_REPLY) {
-    this->handle_reply_(payload, len);
-  } else if (msg_id == MID_NOTE) {
-    this->handle_note_(payload, len);
-  } else {
-    ESP_LOGW(TAG, "Unknown MsgID: 0x%02X", msg_id);
-    this->log_hex_("  Data: ", payload, len);
-  }
-}
-
-void DFRobotAI10Component::handle_reply_(const uint8_t *payload, uint16_t len) {
-  if (len < 2) {
-    ESP_LOGW(TAG, "Reply too short: %d bytes", len);
-    return;
-  }
-
-  // Reply format: [cmd_echo][result][data...]
-  uint8_t cmd_echo = payload[0];
-  uint8_t result = payload[1];
-  this->last_result_ = result;
-
-  ESP_LOGI(TAG, "REPLY: cmd=0x%02X result=%d (%s)", cmd_echo, result, result_to_str_(result));
-
-  // Security Check: Invalidate auth state on failure (e.g. liveness check failed)
-  if (result != RES_SUCCESS) {
-    ESP_LOGW(TAG, "  Command failed: %s", result_to_str_(result));
-    
-    if (cmd_echo == CMD_VERIFY) {
-       this->recognized_ = false;
-       this->last_uid_ = 0;
-       this->last_user_name_ = "";
-       this->last_type_ = TYPE_NONE;
-    }
-    
-    // Clear pending action if Reset failed, to prevent stuck state
-    if (cmd_echo == CMD_RESET) {
-        this->pending_action_ = PENDING_NONE;
-    }
-    
-    return;
-  }
-
-  // Process successful response data
-  const uint8_t *data = payload + 2;
-  uint16_t data_len = len - 2;
-
-  switch (cmd_echo) {
-    case CMD_RESET:
-      ESP_LOGD(TAG, "  Reset successful. Executing pending actions...");
-      this->execute_pending_action_();
-      break;
-
-    case CMD_VERIFY:
-      // Response: UID(2) + userName(32) + admin(1) = 35 bytes
-      if (data_len >= 35) {
-        uint16_t uid = (data[0] << 8) | data[1];
-        char name[33] = {0};
-        memcpy(name, &data[2], 32);
-        name[32] = '\0';
-        uint8_t admin = data[34];
-
-        this->last_uid_ = uid;
-        this->last_user_name_ = name;
-        this->last_type_ = (uid > 1000) ? TYPE_PALM : TYPE_FACE;
-        this->recognized_ = true;
-
-        ESP_LOGI(TAG, "  RECOGNIZED: uid=%d name='%s' admin=%d type=%s",
-                 uid, name, admin,
-                 this->last_type_ == TYPE_FACE ? "face" : "palm");
-        
-        // Trigger event in ESPHome
-        this->on_recognized_callback_.call(this->last_user_name_, this->last_uid_);
-      }
-      break;
-
-    case CMD_SCAN_QR_CODE:
-      if (data_len > 0) {
-        this->last_qr_data_ = std::string((char *)data, data_len);
-        this->last_type_ = TYPE_QR;
-        this->recognized_ = true;
-        
-        ESP_LOGI(TAG, "  QR CODE: '%s'", this->last_qr_data_.c_str());
-        
-        // Trigger QR event in ESPHome
-        this->on_qr_scanned_callback_.call(this->last_qr_data_);
-      }
-      break;
-
-    case CMD_ENROLL_SINGLE:
-      if (data_len >= 2) {
-        uint16_t uid = (data[0] << 8) | data[1];
-        this->last_uid_ = uid;
-        ESP_LOGI(TAG, "  Enrollment successful! uid=%d", uid);
-      }
-      break;
-
-    case CMD_DEL_USER:
-      ESP_LOGI(TAG, "  User deleted");
-      break;
-
-    case CMD_DEL_ALL_USER:
-      ESP_LOGI(TAG, "  All users deleted");
-      this->user_count_ = 0;
-      break;
-
-    case CMD_GET_ALL_USERID:
-      if (data_len >= 1) {
-        uint8_t user_count = data[0];
-        this->user_count_ = user_count;
-        ESP_LOGI(TAG, "  Registered users: %d", user_count);
-        for (uint8_t i = 0; i < user_count && (1 + i * 2 + 1) < data_len; i++) {
-          uint16_t uid = (data[1 + i * 2] << 8) | data[2 + i * 2];
-          ESP_LOGI(TAG, "    UID[%d] = %d", i, uid);
-        }
-      }
-      break;
-
-    default:
-      ESP_LOGD(TAG, "  Unhandled reply for cmd 0x%02X", cmd_echo);
-      this->log_hex_("  Data: ", data, data_len);
-      break;
-  }
-}
-
-void DFRobotAI10Component::handle_note_(const uint8_t *payload, uint16_t len) {
-  // Full note (sNoteData_t): nid(1) + state(2) + left(2) + top(2) + right(2) + bottom(2) + yaw(2) + pitch(2) + roll(2) = 17 bytes
-  if (len >= 17) {
-    uint8_t nid = payload[0];
-    int16_t state = (payload[1] << 8) | payload[2];
-    int16_t left = (payload[3] << 8) | payload[4];
-    int16_t top = (payload[5] << 8) | payload[6];
-    int16_t right = (payload[7] << 8) | payload[8];
-    int16_t bottom = (payload[9] << 8) | payload[10];
-
-    const char *state_str = "unknown";
-    if (state == 0x00) { state_str = "face"; this->face_detected_ = true; }
-    else if (state == (int16_t)0x80) { state_str = "palm"; this->face_detected_ = true; }
-    else { this->face_detected_ = false; }
-
-    ESP_LOGD(TAG, "NOTE: nid=%d state=%s rect=[%d,%d,%d,%d]",
-             nid, state_str, left, top, right, bottom);
-  } else if (len >= 2) {
-    // Short note — state transition updates (e.g. face exit)
-    uint8_t note_type = payload[0];
-    uint8_t note_val = payload[1];
-    
-    // 0x0A 0x00 = Face/Object left the frame
-    if (note_type == 0x0A && note_val == 0x00) {
-      this->face_detected_ = false;
-      this->recognized_ = false; // Reset auth state when user leaves
-    }
-    ESP_LOGD(TAG, "NOTE: %d bytes (type=0x%02X val=0x%02X)", len, note_type, note_val);
-  } else {
-    ESP_LOGD(TAG, "NOTE: %d bytes", len);
-    this->log_hex_("  ", payload, len);
-  }
-}
-
-void DFRobotAI10Component::log_hex_(const char *prefix, const uint8_t *data, size_t len) {
-  if (len == 0) return;
-  std::string hex;
-  hex.reserve(len * 3);
-  for (size_t i = 0; i < len && i < 100; i++) {
-    char tmp[4];
-    sprintf(tmp, "%02X ", data[i]);
-    hex += tmp;
-  }
-  if (len > 100) hex += "...";
-  ESP_LOGD(TAG, "%s%s", prefix, hex.c_str());
-}
-
-const char *DFRobotAI10Component::result_to_str_(uint8_t result) {
+const char *DFRobotAI10Component::result_to_str(uint8_t result) {
   switch (result) {
-    case RES_SUCCESS:              return "success";
-    case RES_REJECTED:             return "rejected";
-    case RES_ABORTED:              return "aborted";
-    case RES_FAILED_CAMERA:        return "camera error";
-    case RES_FAILED_UNKNOWN:       return "unknown error";
-    case RES_FAILED_INVALID_PARAM: return "invalid parameter";
-    case RES_FAILED_NO_MEMORY:     return "no memory";
-    case RES_FAILED_UNKNOWN_USER:  return "unknown user";
-    case RES_FAILED_MAX_USER:      return "max users reached";
-    case RES_FAILED_FACE_ENROLLED: return "face already enrolled";
-    case RES_FAILED_LIVE_CHECK:    return "liveness check failed";
-    case RES_FAILED_TIMEOUT:       return "timeout";
-    default:                       return "unknown";
+    case RES_SUCCESS:
+      return "success";
+    case RES_REJECTED:
+      return "rejected";
+    case RES_ABORTED:
+      return "aborted";
+    case RES_FAILED_CAMERA:
+      return "camera_error";
+    case RES_FAILED_INVALID_PARAM:
+      return "invalid_parameter";
+    case RES_FAILED_NO_MEMORY:
+      return "no_memory";
+    case RES_FAILED_UNKNOWN_USER:
+      return "unknown_user";
+    case RES_FAILED_MAX_USER:
+      return "max_users";
+    case RES_FAILED_FACE_ENROLLED:
+      return "already_enrolled";
+    case RES_FAILED_LIVE_CHECK:
+      return "liveness_failed";
+    case RES_FAILED_TIMEOUT:
+      return "timeout";
+    case RES_FAILED_DETECT_QR:
+      return "qr_failed";
+    case RES_NO_RESPONSE:
+      return "no_response";
+    case RES_CANCELLED:
+      return "cancelled";
+    default:
+      return "unknown_error";
   }
 }
 
